@@ -55,6 +55,7 @@
 - [📅 Day 4 Masterclass: Historical Feature Stores & Out-of-Fold Target Encoding](#-day-4-masterclass-historical-feature-stores--out-of-fold-target-encoding)
   - [Component 1: Point-in-Time Historical Feature Engine (`src/optirank/features/history.py`)](#component-1-point-in-time-historical-feature-engine-srcoptirankfeatureshistorypy)
   - [Component 2: Out-of-Fold Target Encoder with Empirical Bayes (`src/optirank/features/target_encoder.py`)](#component-2-out-of-fold-target-encoder-with-empirical-bayes-srcoptirankfeaturestarget_encoderpy)
+- [📅 Day 5 / New Day 1 Masterclass: Feature Pipeline & Stage-1 LightGBM Pre-Ranker](#14-feature-assembly-pipeline--stage-1-lightgbm-pre-ranker-pipelinepy--baselinepy)
 - [🧪 Comprehensive Production ML Test Suite Breakdown](#-comprehensive-production-ml-test-suite-breakdown)
   - [1. Configuration Smoke Test (`tests/test_smoke.py`)](#1-teststest_smokepy-configuration--environment-integrity)
   - [2. Streaming Parquet & Memory Savings Test (`tests/test_load.py`)](#2-teststest_loadpy-streaming-parquet--memory-ingestion)
@@ -1284,3 +1285,56 @@ def test_independent_campaign_counters(synthetic_history_df: pd.DataFrame) -> No
 
 > **Q2: "In a real-world test suite, how do you verify Empirical Bayes target encoding without relying on full-dataset training runs?"**  
 > **A:** *"We use synthetic micro-datasets with engineered extremal distributions: one category with high frequency ($N=160$) and realistic variance, and an adversarial rare category ($N=5$) with an artificial $100\%$ positive target rate. We assert two mathematical bounds: First, that the rare category's transformed feature is strictly lower than a conservative upper bound (e.g. $< 0.70$ when global prior is $0.25$), proving shrinkage is active. Second, that cold-start inference with unseen category keys falls back to the exact global prior with zero `NaN` values."*
+
+---
+
+## 14. Feature Assembly Pipeline & Stage-1 LightGBM Pre-Ranker (`pipeline.py` & `baseline.py`)
+
+### 💡 Intuitive Analogy: The Automobile Assembly Line & The Exam Proctor
+- **The Feature Assembly Line (`FeaturePipeline`):** Just like a car factory cannot install an odometer before building the chassis, our ML pipeline cannot compute `user_historical_impressions` until `user_proxy` is created by `build_context_features()`. `FeaturePipeline` locks the exact station order:
+  1. `build_context_features()` (time $\sin/\cos$, banner geometry, `user_proxy`)
+  2. `compute_point_in_time_user_features()` (cumulative counts & fatigue flag)
+  3. `OutOfFoldTargetEncoder` (5-fold OOF on train via `fit_transform`, static $O(1)$ lookup on val/live via `transform`)
+- **The Studying vs. Final Exam Boundary (`fit_transform` vs. `transform`):** `fit_transform()` is *studying* (computes global prior $\mu$ and runs 5-bucket OOF voting). `transform()` is the *final exam / live serving* (strictly forbidden from looking at target clicks; performs pure $O(1)$ dictionary lookup).
+- **The Exam Proctor (`early_stopping_rounds=20`):** Stops LightGBM training the moment validation Log-Loss stops improving for 20 consecutive trees, preventing late-epoch noise memorization.
+
+---
+
+### 🔬 Deep Technical Mechanics & Mathematics
+1. **Normalized Entropy (NE) — The Meta/Facebook Ad-Tech Metric:**
+   $$\text{Background Entropy} = -\left(\bar{y} \ln(\bar{y}) + (1 - \bar{y}) \ln(1 - \bar{y})\right)$$
+   $$\text{NE} = \frac{\text{Model Log-Loss}}{\text{Background Entropy}}$$
+   - Because raw Log-Loss shifts dramatically with the base CTR $\bar{y}$, dividing by Background Entropy makes NE scale-invariant across campaigns and traffic slices.
+   - $\text{NE} = 1.0$: No better than predicting the constant global mean $\bar{y}$.
+   - $\text{NE} < 1.0$: Proves genuine predictive information gain over the prior.
+2. **Numerical Safety (`np.clip(probs, 1e-15, 1 - 1e-15)`):** Prevents $\ln(0) = -\infty$ crashes during Log-Loss computation.
+3. **Hyperparameter Guardrails in `LGBMPreRanker`:**
+   - `num_leaves=31`: Expressive non-linear interactions without runaway deep branches.
+   - `min_child_samples=50`: Blocks leaf formation on tiny noisy sample clusters.
+   - `subsample=0.8`, `colsample_bytree=0.8`: Row and column bagging to prevent single-feature dominance.
+
+---
+
+### 💻 Line-by-Line Code Breakdown (`src/optirank/features/pipeline.py` & `src/optirank/models/baseline.py`)
+- **`FeaturePipeline.fit_transform(train_df, target_col)`:** Chains context $\to$ point-in-time history $\to$ OOF target encoding on training data.
+- **`FeaturePipeline.transform(test_df)`:** Chains context $\to$ point-in-time history $\to$ static $O(1)$ target-encoding lookup (zero leakage, cold-start safe).
+- **`LGBMPreRanker.fit(X_train, y_train, X_val, y_val)`:** Trains `lgb.LGBMClassifier` with `binary_logloss` and early stopping callback; records `feature_names_` and `best_iteration_`.
+- **`LGBMPreRanker.predict_proba(X)`:** Slices `[:, 1]` for $P(\text{click}=1)$ and casts to `np.float32` to halve memory footprint.
+- **`LGBMPreRanker.evaluate(X, y)`:** Computes `log_loss`, `roc_auc`, and `normalized_entropy`.
+- **`LGBMPreRanker.get_feature_importances()`:** Extracts both `split` count and total cross-entropy `gain` from `booster_`, sorted descending by `importance_gain`.
+
+---
+
+### 🎯 The Production Failure Modes It Solves
+1. **Training-Serving Feature Order Skew:** Centralizing `MODEL_FEATURE_COLS` and `FeaturePipeline` guarantees identical transformations across offline training and live inference.
+2. **Calling `fit_transform` on Validation/Test Data:** Explicitly separating `fit_transform` and `transform` prevents test-set target statistics from leaking into evaluation.
+3. **Silent `split` vs `gain` Misinterpretation:** High-cardinality numeric features often dominate `split` counts near tree leaves; sorting by `gain` surfaces the features actually driving Log-Loss reduction.
+
+---
+
+### 🎤 Senior/Staff ML Interview Questions & Model Answers
+> **Q1: "Why does Meta/Facebook evaluate CTR models using Normalized Entropy (NE) instead of raw Log-Loss alone?"**  
+> **A:** *"Raw Log-Loss depends heavily on the dataset's base positive rate $\bar{y}$ — a 1% CTR campaign naturally has much lower raw Log-Loss than a 20% CTR campaign, even with a weaker model. Normalized Entropy divides model Log-Loss by the background entropy of the empirical prior, making it scale-invariant across traffic slices. Any NE below $1.0$ proves real information gain over a constant baseline."*
+
+> **Q2: "When inspecting tree feature importances, why sort by `gain` instead of `split`?"**  
+> **A:** *"Split count only measures how frequently a feature is chosen across nodes, which biases toward continuous or high-cardinality features used for minor leaf refinements. Gain measures the total reduction in binary cross-entropy delivered by that feature across all splits, directly reflecting predictive impact."*
